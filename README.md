@@ -1,28 +1,77 @@
-### mini-redis 使用Go语言实现KV CACHE，使用Go语言中的Go Goroutine 并发模型，通过锁解决并发问题/
-###### 支持命令
-现包括PING、ECHO、GET、SET、DEL、EXISTS，以及 COMMAND/CLIENT/CONFIG
+# ShardKV
 
-#### 架构：
-mini-redis
-    /cmd/server 负责启动服务，接收遵循RESP协议的请求并处理，返回结果
-    /internal
-        /command 负责实现Args参数的接受，并把任务分配给对应函数。
-                 当前架构的handler函数就放在command/router里
-        /resp 负责把缓冲读写里的字节读取出来，并根据RESP协议把错误记录，把正确格式的输入转成结构体传给调取对象，如server
-        /server 负责实现Server，以handler函数作为入参函数，设置为server的任务处理函数。 
-                Server负责接收连接请求，并使用任务处理的函数来处理连接请求发送的内容。
-                Server还支持优雅退出，写缓冲。
-        /store  负责数据在内存中的存储 设置了读写锁 防止并发问题
+用 Go 实现的 Redis 协议兼容（RESP2）高并发内存 KV 存储，支持 `redis-cli` / `redis-benchmark` 直连。
 
-#### 调用链路 ： 
-Client -> server -> resp -> command/router -> store
+## 核心特性
 
-#### 使用
-快速开始 go build -o bin/mini-redis ./cmd/server
-运行 终端1 : ./bin/mini-redis 终端2 : redis-cli -p 6380
-测试 make check
-差分测试命令 REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
+- **协议兼容**：完整支持 5 种 RESP2 类型与 Pipeline 批量请求，通过 **89 项真实 Redis 7 差分测试（0 diffs）**。
+- **并发与稳定性**：支持高并发读写、连接空闲超时与优雅关闭，全路径通过 Go `-race` 竞态与零协程泄漏检测。
+- **TTL 过期**：支持秒/毫秒级键过期、剩余时间查询与取消过期。
+- **内存淘汰**：支持配置内存上限并按近似 LRU 策略自动淘汰冷数据。
 
-#### 相关报告
-- [差分测试报告（38 项 0 diffs）](./DIFF_REPORT.md)
-- [基准压测报告（v0 对比真 Redis 7）](./BENCHMARK.md)
+## 性能表现
+
+> 环境：WSL2 Ubuntu（i9-13900HX / 15Gi / Go 1.27.4），`redis-benchmark -c 50 -r 10000 -d 64`。完整口径与优化演进见 [BENCHMARK.md](./BENCHMARK.md)。
+
+| 场景 | 命令 | QPS | P50 延迟 | 相对真 Redis 7 |
+| --- | --- | ---: | ---: | ---: |
+| Pipeline (`-P 16`) | `SET` | **172.1w** | `0.207ms` | **97.1%** |
+| Pipeline (`-P 16`) | `GET` | **193.4w** | `0.175ms` | **87.2%** |
+| 逐条请求 | `SET` / `GET` | **16.3w / 17.0w** | `0.111ms` | P50 持平 |
+
+> 编码微基准 **`0 B/op, 0 allocs/op`** · 用户态锁争抢 **`1.26%`**
+
+## 架构与目录
+
+```text
+Client ──▶ internal/server ──▶ internal/resp ──▶ internal/command ──▶ internal/store
+```
+
+```text
+.
+├── cmd/server/          # 服务入口、环境变量配置与优雅停机编排
+├── internal/
+│   ├── resp/            # RESP2 流式编解码
+│   ├── server/          # TCP Server、Pipeline、超时与差分测试
+│   ├── command/         # 命令路由与参数校验
+│   └── store/           # 分片存储、TTL 过期与近似 LRU 淘汰
+├── BENCHMARK.md         # v0 → v1 性能演进与压测报告
+├── DIFF_REPORT.md       # 真实 Redis 7 协议差分报告（89 项 0 diffs）
+└── Makefile
+```
+
+## 支持命令
+
+| 分类 | 命令 |
+| --- | --- |
+| **基础连通** | `PING [message]` · `ECHO message` |
+| **键值操作** | `SET key value [EX sec \| PX ms]` · `GET key` · `DEL key [key ...]` · `EXISTS key [key ...]` |
+| **过期管理** | `EXPIRE key sec` · `PEXPIRE key ms` · `TTL key` · `PTTL key` · `PERSIST key` |
+| **客户端兼容** | `COMMAND` · `CLIENT` · `CONFIG` |
+
+## 快速开始
+
+```bash
+go build -o bin/shardkv ./cmd/server
+./bin/shardkv                          # 默认监听 :6380
+redis-cli -p 6380                      # 另一终端连接
+```
+
+### 运行配置
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MAX_MEMORY_BYTES` | 不限 | 环境变量，总内存上限（字节），启用近似 LRU 淘汰 |
+| `PPROF_ADDR` | 关闭 | 环境变量，非空时开启 `pprof` 与 mutex 采样（如 `:6060`） |
+| 监听端口 / 空闲超时 | `:6380` / `5m` | 内置默认配置 |
+
+## 测试与报告
+
+```bash
+make check                                                                                     # go vet + go test -race
+REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
+go test -bench=. -benchmem ./internal/resp                                                     # RESP 编码微基准
+```
+
+- [性能演进与压测报告（BENCHMARK.md）](./BENCHMARK.md)
+- [真实 Redis 7 差分测试报告（DIFF_REPORT.md）](./DIFF_REPORT.md)

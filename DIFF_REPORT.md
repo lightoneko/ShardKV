@@ -1,3 +1,32 @@
+# ShardKV vs 真实 Redis 7 协议差分测试报告
+
+通过 [internal/server/diff_test.go](./internal/server/diff_test.go) 将同一批命令序列同时发往 ShardKV 与真实 Redis 7，逐条比对响应类型、内容与错误文案。
+
+## 汇总演进
+
+| 阶段 | 用例总数 | 覆盖范围 | 修复前 Diffs | 修复后 Diffs | 典型修复项 |
+| --- | ---: | --- | ---: | ---: | --- |
+| v0 基础命令 | 38 | `PING`/`ECHO`/`GET`/`SET`/`DEL`/`EXISTS`/Pipeline/未知命令 | 10 | **0** | 报错命令名小写格式、`unknown command` 空格格式、参数校验 |
+| v1.5 TTL 扩展 | **89** | 新增 `SET EX/PX`、`EXPIRE`/`PEXPIRE`、`TTL`/`PTTL`、`PERSIST`、0/负数/溢出/覆盖清 TTL/真实到期 | 1 | **0** | 对齐 Redis 7 `EXPIRE`/`PEXPIRE` 多余参数的 `ERR Unsupported option <opt>` 报错 |
+
+## 复现命令
+
+```bash
+REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
+make check
+```
+
+---
+
+## v1.5 扩展差分结果摘要（89 项 → 0 diffs）
+
+- 首次运行捕获 1 处真实 Redis 7 差异：`EXPIRE key 10 20` 在 Redis 7 下校验可选标志位（`NX|XX|GT|LT`）返回 `ERR Unsupported option 20`，而非参数数量错误。
+- 修复 `router.go` 中 `EXPIRE`/`PEXPIRE` 超参分支后复跑：**89/89 全绿，`differential check finished: 0 total diffs found`**。
+
+---
+
+## v0 初版修复前后原始日志留档（38 项：10 diffs → 0 diffs）
+
 在real-redis里面 对Resp值的返回是有要求的， 比如返回错误时 格式是ERR wrong number of arguments for '小写命令名' command
 同时SET方法还有可选参数 需要处理
 
