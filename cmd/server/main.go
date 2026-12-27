@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -31,7 +32,21 @@ func main() {
 		}()
 	}
 
-	st := store.NewShardedStore()
+	maxMemoryBytesString := os.Getenv("MAX_MEMORY_BYTES")
+
+	var st *store.ShardedStore
+
+	if maxMemoryBytesString != "" {
+		maxMemoryBytes, err := strconv.ParseInt(maxMemoryBytesString, 10, 64)
+		if err != nil {
+			log.Fatalf("OS env args wrong : %v", err)
+		}
+
+		st = store.NewShardedStoreWithMaxMemory(maxMemoryBytes)
+	} else {
+		st = store.NewShardedStore()
+	}
+
 	st.StartActiveExpire(100 * time.Millisecond)
 	router := command.NewRouter(st)
 

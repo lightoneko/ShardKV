@@ -428,6 +428,356 @@ func TestStoreActiveExpireConcurrentStress(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 }
 
+func keysInShard(targetShard, count int) []string {
+	keys := make([]string, 0, count)
+	for i := 0; len(keys) < count; i++ {
+		k := fmt.Sprintf("sh%d:k%d", targetShard, i)
+		if hashStringToShard(k) == targetShard {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func payloadForTotalSize(key string, total int) []byte {
+	n := total - len(key)
+	if n < 0 {
+		n = 0
+	}
+	return bytes.Repeat([]byte("v"), n)
+}
+
+func runWithTimeout(t *testing.T, d time.Duration, desc string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("timeout after %v (%s): likely infinite loop in eviction", d, desc)
+	}
+}
+
+func TestStoreEvictionCapacityAndAccounting(t *testing.T) {
+	t.Run("shard_budget_divides_total_max_bytes", func(t *testing.T) {
+		const perShard int64 = 100
+		s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+		if s.shardMaxBytes != perShard {
+			t.Fatalf("shardMaxBytes = %d, want %d (maxBytes / shardNum)", s.shardMaxBytes, perShard)
+		}
+		if got := NewShardedStoreWithMaxMemory(0).shardMaxBytes; got != 0 {
+			t.Fatalf("maxBytes=0 => shardMaxBytes = %d, want 0 (unlimited)", got)
+		}
+		if got := NewShardedStoreWithMaxMemory(-100).shardMaxBytes; got != 0 {
+			t.Fatalf("maxBytes=-100 => shardMaxBytes = %d, want 0 (unlimited)", got)
+		}
+		if got := NewShardedStoreWithMaxMemory(10).shardMaxBytes; got < 1 {
+			t.Fatalf("small positive maxBytes=10 => shardMaxBytes = %d, want >= 1", got)
+		}
+	})
+
+	t.Run("small_shard_fewer_than_sample_size_no_hang", func(t *testing.T) {
+		const perShard int64 = 60
+		s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+		keys := keysInShard(0, 4)
+
+		runWithTimeout(t, time.Second, "evict when len(sh.entry) < 5", func() {
+			for _, k := range keys {
+				s.Set(k, payloadForTotalSize(k, 20))
+			}
+		})
+
+		sh := &s.shards[0]
+		sh.mu.RLock()
+		used := sh.usedBytes
+		cnt := len(sh.entry)
+		sh.mu.RUnlock()
+
+		if used > perShard {
+			t.Fatalf("shard usedBytes = %d, exceeds shardMaxBytes %d", used, perShard)
+		}
+		if cnt != 3 {
+			t.Fatalf("shard entry count = %d, want 3", cnt)
+		}
+		if _, ok := s.Get(keys[3]); !ok {
+			t.Fatalf("newly inserted key %q should exist", keys[3])
+		}
+	})
+
+	t.Run("used_bytes_exact_accounting_across_ops", func(t *testing.T) {
+		s := NewShardedStoreWithMaxMemory(1000 * int64(shardNum))
+		keys := keysInShard(0, 3)
+		k0, k1, k2 := keys[0], keys[1], keys[2]
+
+		checkUsed := func(want int64, step string) {
+			t.Helper()
+			sh := &s.shards[0]
+			sh.mu.RLock()
+			got := sh.usedBytes
+			sh.mu.RUnlock()
+			if got != want {
+				t.Fatalf("%s: usedBytes = %d, want %d", step, got, want)
+			}
+		}
+
+		s.Set(k0, payloadForTotalSize(k0, 25))
+		checkUsed(25, "after Set")
+
+		s.Set(k0, payloadForTotalSize(k0, 50))
+		checkUsed(50, "after overwrite Set")
+
+		s.SetWithTTL(k0, payloadForTotalSize(k0, 30), 15*time.Millisecond)
+		checkUsed(30, "after overwrite SetWithTTL")
+
+		time.Sleep(25 * time.Millisecond)
+		if _, ok := s.Get(k0); ok {
+			t.Fatalf("expected %q to expire", k0)
+		}
+		checkUsed(0, "after lazy expiration in Get")
+
+		s.Set(k1, payloadForTotalSize(k1, 40))
+		checkUsed(40, "after Set k1")
+		if del := s.Del([]string{k1, k1}); del != 1 {
+			t.Fatalf("Del(k1) = %d, want 1", del)
+		}
+		checkUsed(0, "after Del k1")
+
+		s.SetWithTTL(k2, payloadForTotalSize(k2, 35), time.Minute)
+		checkUsed(35, "after SetWithTTL k2")
+		if !s.Expire(k2, 0) {
+			t.Fatalf("Expire(k2, 0) = false, want true")
+		}
+		checkUsed(0, "after Expire(k2, 0)")
+	})
+
+	t.Run("single_oversized_entry_does_not_hang", func(t *testing.T) {
+		const perShard int64 = 50
+		s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+		keys := keysInShard(0, 4)
+
+		s.Set(keys[0], payloadForTotalSize(keys[0], 15))
+		s.Set(keys[1], payloadForTotalSize(keys[1], 15))
+		s.Set(keys[2], payloadForTotalSize(keys[2], 15))
+
+		huge := payloadForTotalSize(keys[3], 200)
+		runWithTimeout(t, time.Second, "oversized single entry", func() {
+			s.Set(keys[3], huge)
+		})
+
+		got, ok := s.Get(keys[3])
+		if !ok || !bytes.Equal(got, huge) {
+			t.Fatalf("oversized key missing or corrupted")
+		}
+		sh := &s.shards[0]
+		sh.mu.RLock()
+		cnt := len(sh.entry)
+		used := sh.usedBytes
+		sh.mu.RUnlock()
+		if cnt != 1 || used != 200 {
+			t.Fatalf("after oversized insert: len=%d usedBytes=%d, want len=1 usedBytes=200", cnt, used)
+		}
+	})
+
+	t.Run("expired_keys_evicted_before_live_keys", func(t *testing.T) {
+		const perShard int64 = 60
+		keys := keysInShard(0, 4)
+		// Repeat to cover randomized Go map iteration orders (e.g. visiting live key before expired key).
+		for trial := 0; trial < 15; trial++ {
+			s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+			s.SetWithTTL(keys[0], payloadForTotalSize(keys[0], 20), 5*time.Millisecond)
+			s.SetWithTTL(keys[1], payloadForTotalSize(keys[1], 20), 5*time.Millisecond)
+			s.Set(keys[2], payloadForTotalSize(keys[2], 20))
+			time.Sleep(12 * time.Millisecond)
+
+			runWithTimeout(t, time.Second, "evict expired before live", func() {
+				s.Set(keys[3], payloadForTotalSize(keys[3], 20))
+			})
+
+			if _, ok := s.Get(keys[2]); !ok {
+				t.Fatalf("trial %d: live key %q was wrongly evicted even though expired keys freed enough space", trial, keys[2])
+			}
+			if _, ok := s.Get(keys[3]); !ok {
+				t.Fatalf("trial %d: newly inserted key %q missing", trial, keys[3])
+			}
+		}
+	})
+}
+
+func TestStoreEvictionApproximatedLRUPreservesHotKeys(t *testing.T) {
+	t.Run("exact_lru_when_entries_at_most_sample_size", func(t *testing.T) {
+		const perShard int64 = 100
+		keys := keysInShard(0, 5)
+
+		// With 4 entries (<= sample size 5), every entry is sampled so the oldest lastAccess must be evicted.
+		// Repeat 8 times so broken random eviction has (1/4)^8 < 0.002% chance of passing.
+		for trial := 0; trial < 8; trial++ {
+			s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+			for i := 0; i < 4; i++ {
+				s.Set(keys[i], payloadForTotalSize(keys[i], 25))
+				time.Sleep(2 * time.Millisecond)
+			}
+			// Touch keys[0] via Get so keys[1] becomes strictly the least-recently-used key.
+			if _, ok := s.Get(keys[0]); !ok {
+				t.Fatalf("trial %d: expected keys[0] to exist", trial)
+			}
+			time.Sleep(2 * time.Millisecond)
+
+			runWithTimeout(t, time.Second, "evict oldest key in 4-key shard", func() {
+				s.Set(keys[4], payloadForTotalSize(keys[4], 25))
+			})
+
+			if _, ok := s.Get(keys[1]); ok {
+				t.Fatalf("trial %d: expected oldest key %q to be evicted", trial, keys[1])
+			}
+			for _, survive := range []string{keys[0], keys[2], keys[3], keys[4]} {
+				if _, ok := s.Get(survive); !ok {
+					t.Fatalf("trial %d: expected newer/hot key %q to survive eviction", trial, survive)
+				}
+			}
+		}
+	})
+
+	t.Run("hot_keys_survive_under_sampling_pressure", func(t *testing.T) {
+		const entryBytes = 40
+		const perShard int64 = 25 * entryBytes // capacity for 25 keys in shard 0
+		s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+		keys := keysInShard(0, 120)
+		hotKeys := keys[:8]
+		coldKeys := keys[8:]
+
+		for _, k := range hotKeys {
+			s.Set(k, payloadForTotalSize(k, entryBytes))
+		}
+		time.Sleep(2 * time.Millisecond)
+
+		for i, k := range coldKeys {
+			// Refresh hot keys periodically while flooding cold keys.
+			if i%3 == 0 {
+				time.Sleep(time.Millisecond)
+				for _, hk := range hotKeys {
+					_, _ = s.Get(hk)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			s.Set(k, payloadForTotalSize(k, entryBytes))
+		}
+
+		survived := 0
+		for _, hk := range hotKeys {
+			if _, ok := s.Get(hk); ok {
+				survived++
+			}
+		}
+		if survived < 6 {
+			t.Fatalf("only %d/%d hot keys survived approximated LRU eviction, want >= 6", survived, len(hotKeys))
+		}
+		sh := &s.shards[0]
+		sh.mu.RLock()
+		used := sh.usedBytes
+		sh.mu.RUnlock()
+		if used > perShard {
+			t.Fatalf("shard usedBytes = %d, exceeds shardMaxBytes %d", used, perShard)
+		}
+	})
+
+	t.Run("ttl_hot_key_also_refreshes_lru", func(t *testing.T) {
+		const perShard int64 = 100
+		keys := keysInShard(0, 5)
+
+		for trial := 0; trial < 8; trial++ {
+			s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+			// keys[0] has a long TTL (not expired), keys[1..3] are permanent.
+			s.SetWithTTL(keys[0], payloadForTotalSize(keys[0], 25), time.Minute)
+			time.Sleep(2 * time.Millisecond)
+			for i := 1; i < 4; i++ {
+				s.Set(keys[i], payloadForTotalSize(keys[i], 25))
+				time.Sleep(2 * time.Millisecond)
+			}
+			// Reading the live TTL key must refresh its lastAccess so keys[1] is evicted instead.
+			if _, ok := s.Get(keys[0]); !ok {
+				t.Fatalf("trial %d: expected live TTL key %q to exist", trial, keys[0])
+			}
+			time.Sleep(2 * time.Millisecond)
+
+			runWithTimeout(t, time.Second, "evict oldest key when hot key has TTL", func() {
+				s.Set(keys[4], payloadForTotalSize(keys[4], 25))
+			})
+
+			if _, ok := s.Get(keys[1]); ok {
+				t.Fatalf("trial %d: expected oldest key %q to be evicted", trial, keys[1])
+			}
+			if _, ok := s.Get(keys[0]); !ok {
+				t.Fatalf("trial %d: live TTL hot key %q was wrongly evicted (Get did not update lastAccess)", trial, keys[0])
+			}
+		}
+	})
+}
+
+func TestStoreEvictionConcurrentStress(t *testing.T) {
+	const perShard int64 = 256
+	s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+	s.StartActiveExpire(2 * time.Millisecond)
+	defer s.Close()
+
+	const workers = 12
+	const ops = 300
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(id int) {
+			defer wg.Done()
+			for i := range ops {
+				k := fmt.Sprintf("evict:%d", (id*17+i)%96)
+				val := bytes.Repeat([]byte("a"), 16+(i%64))
+				switch i % 7 {
+				case 0:
+					s.Set(k, val)
+				case 1:
+					s.SetWithTTL(k, val, time.Duration((i%5)+1)*time.Millisecond)
+				case 2:
+					_, _ = s.Get(k)
+				case 3:
+					_ = s.Del([]string{k})
+				case 4:
+					_ = s.Expire(k, 3*time.Millisecond)
+				case 5:
+					_ = s.Persist(k)
+				case 6:
+					_ = s.PTTL(k)
+				}
+			}
+		}(w)
+	}
+
+	runWithTimeout(t, 10*time.Second, "concurrent eviction + active expire stress", func() {
+		wg.Wait()
+	})
+
+	// Verify exact usedBytes and expires invariants on every shard.
+	for i := 0; i < shardNum; i++ {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		var sum int64
+		for k, e := range sh.entry {
+			sum += entrySize(k, e.data)
+		}
+		if sh.usedBytes != sum {
+			sh.mu.Unlock()
+			t.Fatalf("shard %d usedBytes drift: got %d, exact sum %d", i, sh.usedBytes, sum)
+		}
+		for k := range sh.expires {
+			if _, ok := sh.entry[k]; !ok {
+				sh.mu.Unlock()
+				t.Fatalf("shard %d zombie key %q in expires map without entry", i, k)
+			}
+		}
+		sh.mu.Unlock()
+	}
+}
+
 func BenchmarkStoreParallelSet(b *testing.B) {
 	keys := make([]string, 10000)
 	for i := range keys {

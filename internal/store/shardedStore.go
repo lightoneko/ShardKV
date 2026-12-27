@@ -4,30 +4,56 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const shardNum int = 64
 
+/*
+Function List
+
+NewShardedStore
+Set
+Get
+Del
+Exists
+SetWithTTL
+Expire
+PTTL
+Persist
+StartActiveExpire
+activeExpireLoop
+Close
+hashStringToShard
+isExpire
+deleteLocked
+---------------
+
+*/
+
 type entry struct {
-	data     []byte
-	ExpireAt int64
+	data       []byte
+	ExpireAt   int64
+	lastAccess atomic.Int64
 }
 
 type shard struct {
-	_       [32]byte
-	mu      sync.RWMutex
-	entry   map[string]*entry
-	expires map[string]struct{}
+	_         [32]byte
+	mu        sync.RWMutex
+	entry     map[string]*entry
+	expires   map[string]struct{}
+	usedBytes int64
 }
 
 type ShardedStore struct {
-	shards    []shard
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	startOnce sync.Once
-	closeOnce sync.Once
+	shards        []shard
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	startOnce     sync.Once
+	closeOnce     sync.Once
+	shardMaxBytes int64
 }
 
 func NewShardedStore() *ShardedStore {
@@ -48,6 +74,23 @@ func NewShardedStore() *ShardedStore {
 	return &sds
 }
 
+func NewShardedStoreWithMaxMemory(maxBytes int64) *ShardedStore {
+
+	sds := NewShardedStore()
+
+	sds.shardMaxBytes = maxBytes / int64(shardNum)
+
+	if sds.shardMaxBytes <= 0 {
+		sds.shardMaxBytes = 0
+	}
+
+	if maxBytes > 0 && sds.shardMaxBytes == 0 {
+		sds.shardMaxBytes = 1
+	}
+
+	return sds
+}
+
 func (s *ShardedStore) Set(key string, value []byte) {
 	whichShard := hashStringToShard(key)
 
@@ -56,9 +99,22 @@ func (s *ShardedStore) Set(key string, value []byte) {
 
 	toStore := bytes.Clone(value)
 
-	s.shards[whichShard].entry[key] = &entry{data: toStore, ExpireAt: InfinityTTL}
+	deleteLocked(&s.shards[whichShard], key)
 
-	delete(s.shards[whichShard].expires, key)
+	newBytes := entrySize(key, toStore)
+
+	if s.shardMaxBytes > 0 {
+		s.evictLocked(&s.shards[whichShard], newBytes)
+	}
+
+	s.shards[whichShard].usedBytes += newBytes
+
+	e := &entry{data: toStore, ExpireAt: InfinityTTL}
+
+	e.lastAccess.Store(time.Now().UnixNano())
+
+	s.shards[whichShard].entry[key] = e
+
 }
 
 func (s *ShardedStore) Get(key string) ([]byte, bool) {
@@ -78,6 +134,7 @@ func (s *ShardedStore) Get(key string) ([]byte, bool) {
 
 		if value.ExpireAt == InfinityTTL {
 			toStore = bytes.Clone(value.data)
+			value.lastAccess.Store(time.Now().UnixNano())
 			return value, false, true
 		}
 
@@ -86,6 +143,7 @@ func (s *ShardedStore) Get(key string) ([]byte, bool) {
 		}
 
 		toStore = bytes.Clone(value.data)
+		value.lastAccess.Store(time.Now().UnixNano())
 		return value, false, true
 	}()
 
@@ -110,6 +168,7 @@ func (s *ShardedStore) Get(key string) ([]byte, bool) {
 			}
 
 			toStore := bytes.Clone(valueLock.data)
+			valueLock.lastAccess.Store(time.Now().UnixNano())
 
 			return toStore, true
 		}()
@@ -215,9 +274,24 @@ func (s *ShardedStore) SetWithTTL(key string, value []byte, ttl time.Duration) {
 
 	//把负数时间处理留在router里
 
-	s.shards[whichShard].entry[key] = &entry{data: toStore, ExpireAt: time.Now().Add(ttl).UnixMilli()}
+	deleteLocked(&s.shards[whichShard], key)
+
+	newBytes := entrySize(key, toStore)
+
+	if s.shardMaxBytes > 0 {
+		s.evictLocked(&s.shards[whichShard], newBytes)
+	}
+
+	e := &entry{data: toStore, ExpireAt: time.Now().Add(ttl).UnixMilli()}
+
+	e.lastAccess.Store(time.Now().UnixNano())
+
+	s.shards[whichShard].usedBytes += newBytes
+
+	s.shards[whichShard].entry[key] = e
 
 	s.shards[whichShard].expires[key] = struct{}{}
+
 }
 
 func (s *ShardedStore) Expire(key string, ttl time.Duration) bool {
@@ -461,6 +535,54 @@ func (s *ShardedStore) Close() {
 	})
 }
 
+const perRoundSelect int = 5
+
+const MaxInt64 = 1<<63 - 1
+
+func (s *ShardedStore) evictLocked(sh *shard, newSize int64) {
+	count := 0
+
+	for sh.usedBytes+newSize > s.shardMaxBytes && len(sh.entry) > 0 {
+		count = 0
+
+		var minAccess int64 = MaxInt64
+
+		var toDeleteKey string
+
+		tn := time.Now().UnixMilli()
+
+		for k, e := range sh.entry {
+			//diff的时候 我想如果isExpire的话 那判断一下是不是仍然大于最大内存，
+			//如果是的话 直接保留刚刚判断的几个toDeleteKey继续用
+
+			if s.isExpire(e.ExpireAt, tn) {
+				deleteLocked(sh, k)
+				if sh.usedBytes+newSize > s.shardMaxBytes && len(sh.entry) > 0 {
+					continue
+				}
+
+				break
+			}
+
+			ts := e.lastAccess.Load()
+
+			if minAccess > ts {
+				minAccess = ts
+				toDeleteKey = k
+			}
+
+			count++
+			if count == perRoundSelect {
+				break
+			}
+		}
+
+		if sh.usedBytes+newSize > s.shardMaxBytes && len(sh.entry) > 0 && count > 0 {
+			deleteLocked(sh, toDeleteKey)
+		}
+	}
+}
+
 const hPrime uint32 = uint32(16777619)
 
 func hashStringToShard(key string) (val int) {
@@ -487,6 +609,19 @@ func (s *ShardedStore) isExpire(ttl int64, nowTime int64) bool {
 
 func deleteLocked(sh *shard, key string) {
 	//mustLockCanUseThisFunction!
+
+	old, ok := sh.entry[key]
+
+	if !ok {
+		return
+	}
+
 	delete(sh.entry, key)
 	delete(sh.expires, key)
+
+	sh.usedBytes -= entrySize(key, old.data)
+}
+
+func entrySize(key string, val []byte) int64 {
+	return int64(len(key) + len(val))
 }
