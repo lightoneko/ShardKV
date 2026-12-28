@@ -172,10 +172,10 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 	// Use an isolated prefix so we never collide with other keys in real Redis.
 	p := fmt.Sprintf("diff_%d_", time.Now().UnixNano())
 	k1, k2, k3, kEmpty, kBin, kUTF8 := p+"k1", p+"k2", p+"k3", p+"empty", p+"bin", p+"utf8"
-	kTTL1, kTTL2, kExp := p+"ttl1", p+"ttl2", p+"exp"
+	kTTL1, kTTL2, kExp, kOvf, kOvf2 := p+"ttl1", p+"ttl2", p+"exp", p+"ovf", p+"ovf2"
 	defer func() {
 		// Best-effort cleanup on real Redis.
-		_ = realCli.do(t, []string{"DEL", k1, k2, k3, kEmpty, kBin, kUTF8, kTTL1, kTTL2, kExp})
+		_ = realCli.do(t, []string{"DEL", k1, k2, k3, kEmpty, kBin, kUTF8, kTTL1, kTTL2, kExp, kOvf, kOvf2})
 	}()
 
 	cases := []struct {
@@ -284,6 +284,20 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 		{"set_then_pexpire_neg", []string{"SET", kTTL2, "v"}},
 		{"pexpire_neg_deletes", []string{"PEXPIRE", kTTL2, "-10"}},
 		{"pttl_after_pexpire_neg", []string{"PTTL", kTTL2}},
+
+		// Large TTL & int64 overflow differential checks.
+		{"set_for_large_expire", []string{"SET", kOvf, "keep"}},
+		{"expire_large_valid_9999999999", []string{"EXPIRE", kOvf, "9999999999"}},
+		{"get_after_large_expire", []string{"GET", kOvf}},
+		{"expire_add_overflow_err", []string{"EXPIRE", kOvf, "9223372036854775"}},
+		{"expire_mul_overflow_err", []string{"EXPIRE", kOvf, "9223372036854775807"}},
+		{"expire_neg_mul_overflow_err", []string{"EXPIRE", kOvf, "-9223372036854775808"}},
+		{"pexpire_add_overflow_err", []string{"PEXPIRE", kOvf, "9223372036854775807"}},
+		{"get_after_rejected_overflow_expires", []string{"GET", kOvf}},
+		{"set_ex_large_valid_9999999999", []string{"SET", kOvf2, "keep2", "EX", "9999999999"}},
+		{"get_after_set_ex_large", []string{"GET", kOvf2}},
+		{"set_ex_add_overflow_err", []string{"SET", kOvf2, "x", "EX", "9223372036854775"}},
+		{"set_px_add_overflow_err", []string{"SET", kOvf2, "x", "PX", "9223372036854775807"}},
 	}
 
 	var diffs int

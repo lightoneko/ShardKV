@@ -252,3 +252,54 @@ func TestRouterTTLCommands(t *testing.T) {
 		t.Fatalf("TTL expired short = %+v, want -2", got)
 	}
 }
+
+func TestRouterLargeAndOverflowTTL(t *testing.T) {
+	r := NewRouter(store.NewShardedStore())
+
+	// 9999999999 seconds exceeds Go time.Duration (~292y) but is valid in Redis 7.
+	_ = r.Execute(cmdArgs("SET", "big", "keep"))
+	if got := r.Execute(cmdArgs("EXPIRE", "big", "9999999999")); got.Type != resp.Integer || got.Int != 1 {
+		t.Fatalf("EXPIRE big 9999999999 = %+v, want Integer(1)", got)
+	}
+	if got := r.Execute(cmdArgs("GET", "big")); got.Type != resp.BulkString || string(got.Bulk) != "keep" {
+		t.Fatalf("GET big after large EXPIRE = %+v, want BulkString(keep)", got)
+	}
+	if got := r.Execute(cmdArgs("TTL", "big")); got.Type != resp.Integer || got.Int < 9999999998 || got.Int > 9999999999 {
+		t.Fatalf("TTL big = %+v, want ~9999999999", got)
+	}
+
+	if got := r.Execute(cmdArgs("SET", "big2", "keep2", "EX", "9999999999")); got.Type != resp.SimpleString || string(got.Bulk) != "OK" {
+		t.Fatalf("SET big2 EX 9999999999 = %+v, want OK", got)
+	}
+	if got := r.Execute(cmdArgs("GET", "big2")); got.Type != resp.BulkString || string(got.Bulk) != "keep2" {
+		t.Fatalf("GET big2 = %+v, want BulkString(keep2)", got)
+	}
+
+	// Overflow cases must return Redis-compatible error and MUST NOT delete the key.
+	overflowCases := []struct {
+		args    []string
+		wantErr string
+	}{
+		// Layer 2 (nowMs + ttlMs) overflow even though 9223372036854775 * 1000 fits int64.
+		{[]string{"EXPIRE", "big", "9223372036854775"}, "ERR invalid expire time in 'expire' command"},
+		// Layer 1 (sec * 1000) positive & negative overflow.
+		{[]string{"EXPIRE", "big", "9223372036854775807"}, "ERR invalid expire time in 'expire' command"},
+		{[]string{"EXPIRE", "big", "-9223372036854775808"}, "ERR invalid expire time in 'expire' command"},
+		// PEXPIRE Layer 2 overflow.
+		{[]string{"PEXPIRE", "big", "9223372036854775807"}, "ERR invalid expire time in 'pexpire' command"},
+		// SET EX/PX Layer 1 & Layer 2 overflow.
+		{[]string{"SET", "big3", "v", "EX", "9223372036854775"}, "ERR invalid expire time in 'set' command"},
+		{[]string{"SET", "big3", "v", "PX", "9223372036854775807"}, "ERR invalid expire time in 'set' command"},
+	}
+	for _, tc := range overflowCases {
+		got := r.Execute(cmdArgs(tc.args...))
+		if got.Type != resp.Error || string(got.Bulk) != tc.wantErr {
+			t.Fatalf("%v = %+v, want Error(%q)", tc.args, got, tc.wantErr)
+		}
+	}
+
+	// Key "big" must still exist untouched after rejected overflow EXPIRE/PEXPIRE calls.
+	if got := r.Execute(cmdArgs("GET", "big")); got.Type != resp.BulkString || string(got.Bulk) != "keep" {
+		t.Fatalf("GET big after rejected overflow commands = %+v, want BulkString(keep)", got)
+	}
+}

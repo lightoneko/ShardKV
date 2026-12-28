@@ -127,6 +127,9 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		if s.IdleTimeout > 0 && (reader.Buffered() == 0 || countFlush == 0) {
 			conn.SetReadDeadline(time.Now().Add(s.IdleTimeout))
+			if s.isClosed.Load() {
+				return
+			}
 		}
 		v, err := resp.ReadValue(reader)
 		if err != nil {

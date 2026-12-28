@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"testing"
@@ -167,7 +168,7 @@ func TestStoreTTLAndLazyExpiration(t *testing.T) {
 	if got := s.PTTL("missing"); got != -2 {
 		t.Fatalf("PTTL(missing) = %d, want -2", got)
 	}
-	if s.Expire("missing", time.Second) {
+	if s.Expire("missing", 1000) {
 		t.Fatalf("Expire(missing) = true, want false")
 	}
 	if s.Expire("missing", 0) {
@@ -187,7 +188,7 @@ func TestStoreTTLAndLazyExpiration(t *testing.T) {
 	}
 
 	// 3. SetWithTTL + overwrite with Set clears TTL.
-	s.SetWithTTL("over", []byte("v1"), 5*time.Second)
+	s.SetWithTTL("over", []byte("v1"), 5000)
 	if pttl := s.PTTL("over"); pttl <= 0 || pttl > 5000 {
 		t.Fatalf("PTTL(over) = %d, want in (0, 5000]", pttl)
 	}
@@ -197,7 +198,7 @@ func TestStoreTTLAndLazyExpiration(t *testing.T) {
 	}
 
 	// 4. Expire + Persist lifecycle.
-	if !s.Expire("perm", 80*time.Millisecond) {
+	if !s.Expire("perm", 80) {
 		t.Fatalf("Expire(perm) = false, want true")
 	}
 	if pttl := s.PTTL("perm"); pttl <= 0 || pttl > 80 {
@@ -222,7 +223,7 @@ func TestStoreTTLAndLazyExpiration(t *testing.T) {
 		t.Fatalf("Get(z0) after Expire(0) = ok, want false")
 	}
 	s.Set("zneg", []byte("1"))
-	if !s.Expire("zneg", -5*time.Second) {
+	if !s.Expire("zneg", -5000) {
 		t.Fatalf("Expire(zneg, -5s) = false, want true")
 	}
 	if s.PTTL("zneg") != -2 {
@@ -232,7 +233,7 @@ func TestStoreTTLAndLazyExpiration(t *testing.T) {
 	// 6. Lazy expiration across every entry point (Get, Exists, Del, PTTL, Expire, Persist).
 	keys := []string{"exp_get", "exp_exists", "exp_del", "exp_pttl", "exp_expire", "exp_persist"}
 	for _, k := range keys {
-		s.SetWithTTL(k, []byte("short"), 35*time.Millisecond)
+		s.SetWithTTL(k, []byte("short"), 35)
 	}
 	time.Sleep(60 * time.Millisecond)
 
@@ -248,7 +249,7 @@ func TestStoreTTLAndLazyExpiration(t *testing.T) {
 	if pttl := s.PTTL("exp_pttl"); pttl != -2 {
 		t.Fatalf("PTTL(expired) = %d, want -2", pttl)
 	}
-	if s.Expire("exp_expire", time.Second) {
+	if s.Expire("exp_expire", 1000) {
 		t.Fatalf("Expire(expired) = true, want false")
 	}
 	if s.Persist("exp_persist") {
@@ -284,7 +285,7 @@ func TestStoreTTLConcurrentAccess(t *testing.T) {
 				case 0:
 					s.Set(k, val)
 				case 1:
-					s.SetWithTTL(k, val, time.Duration((i%5)+1)*time.Millisecond)
+					s.SetWithTTL(k, val, int64((i%5)+1))
 				case 2:
 					if got, ok := s.Get(k); ok && len(got) > 0 {
 						got[0] = 'X'
@@ -297,7 +298,7 @@ func TestStoreTTLConcurrentAccess(t *testing.T) {
 						return
 					}
 				case 5:
-					_ = s.Expire(k, time.Duration((i%4)-1)*time.Millisecond)
+					_ = s.Expire(k, int64((i%4)-1))
 				case 6:
 					_ = s.Persist(k)
 				case 7:
@@ -324,15 +325,15 @@ func TestStoreActiveExpireAndZeroLeak(t *testing.T) {
 	// plus permanent, overwritten, and persisted keys.
 	const expiringCount = 3000
 	for i := 0; i < expiringCount; i++ {
-		s.SetWithTTL(fmt.Sprintf("exp:%d", i), []byte("v"), 25*time.Millisecond)
+		s.SetWithTTL(fmt.Sprintf("exp:%d", i), []byte("v"), 25)
 	}
 	for i := 0; i < 20; i++ {
 		s.Set(fmt.Sprintf("perm:%d", i), []byte("keep"))
 		kOver := fmt.Sprintf("over:%d", i)
-		s.SetWithTTL(kOver, []byte("tmp"), 25*time.Millisecond)
+		s.SetWithTTL(kOver, []byte("tmp"), 25)
 		s.Set(kOver, []byte("keep"))
 		kPers := fmt.Sprintf("pers:%d", i)
-		s.SetWithTTL(kPers, []byte("tmp"), 25*time.Millisecond)
+		s.SetWithTTL(kPers, []byte("tmp"), 25)
 		s.Persist(kPers)
 	}
 
@@ -392,7 +393,7 @@ func TestStoreActiveExpireConcurrentStress(t *testing.T) {
 	for i := 0; seededShard63 < 400; i++ {
 		k := fmt.Sprintf("s63:%d", i)
 		if hashStringToShard(k) == shardNum-1 {
-			s.SetWithTTL(k, []byte("x"), 5*time.Millisecond)
+			s.SetWithTTL(k, []byte("x"), 5)
 			seededShard63++
 		}
 	}
@@ -408,7 +409,7 @@ func TestStoreActiveExpireConcurrentStress(t *testing.T) {
 				k := fmt.Sprintf("mix:%d", (id*13+i)%64)
 				switch i % 6 {
 				case 0:
-					s.SetWithTTL(k, []byte("v"), time.Duration((i%4)+1)*time.Millisecond)
+					s.SetWithTTL(k, []byte("v"), int64((i%4)+1))
 				case 1:
 					s.Set(k, []byte("p"))
 				case 2:
@@ -416,7 +417,7 @@ func TestStoreActiveExpireConcurrentStress(t *testing.T) {
 				case 3:
 					_, _ = s.Get(k)
 				case 4:
-					_ = s.Expire(k, 2*time.Millisecond)
+					_ = s.Expire(k, 2)
 				case 5:
 					_ = s.Persist(k)
 				}
@@ -529,7 +530,7 @@ func TestStoreEvictionCapacityAndAccounting(t *testing.T) {
 		s.Set(k0, payloadForTotalSize(k0, 50))
 		checkUsed(50, "after overwrite Set")
 
-		s.SetWithTTL(k0, payloadForTotalSize(k0, 30), 15*time.Millisecond)
+		s.SetWithTTL(k0, payloadForTotalSize(k0, 30), 15)
 		checkUsed(30, "after overwrite SetWithTTL")
 
 		time.Sleep(25 * time.Millisecond)
@@ -545,7 +546,7 @@ func TestStoreEvictionCapacityAndAccounting(t *testing.T) {
 		}
 		checkUsed(0, "after Del k1")
 
-		s.SetWithTTL(k2, payloadForTotalSize(k2, 35), time.Minute)
+		s.SetWithTTL(k2, payloadForTotalSize(k2, 35), 60_000)
 		checkUsed(35, "after SetWithTTL k2")
 		if !s.Expire(k2, 0) {
 			t.Fatalf("Expire(k2, 0) = false, want true")
@@ -587,8 +588,8 @@ func TestStoreEvictionCapacityAndAccounting(t *testing.T) {
 		// Repeat to cover randomized Go map iteration orders (e.g. visiting live key before expired key).
 		for trial := 0; trial < 15; trial++ {
 			s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
-			s.SetWithTTL(keys[0], payloadForTotalSize(keys[0], 20), 5*time.Millisecond)
-			s.SetWithTTL(keys[1], payloadForTotalSize(keys[1], 20), 5*time.Millisecond)
+			s.SetWithTTL(keys[0], payloadForTotalSize(keys[0], 20), 5)
+			s.SetWithTTL(keys[1], payloadForTotalSize(keys[1], 20), 5)
 			s.Set(keys[2], payloadForTotalSize(keys[2], 20))
 			time.Sleep(12 * time.Millisecond)
 
@@ -690,7 +691,7 @@ func TestStoreEvictionApproximatedLRUPreservesHotKeys(t *testing.T) {
 		for trial := 0; trial < 8; trial++ {
 			s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
 			// keys[0] has a long TTL (not expired), keys[1..3] are permanent.
-			s.SetWithTTL(keys[0], payloadForTotalSize(keys[0], 25), time.Minute)
+			s.SetWithTTL(keys[0], payloadForTotalSize(keys[0], 25), 60_000)
 			time.Sleep(2 * time.Millisecond)
 			for i := 1; i < 4; i++ {
 				s.Set(keys[i], payloadForTotalSize(keys[i], 25))
@@ -736,13 +737,13 @@ func TestStoreEvictionConcurrentStress(t *testing.T) {
 				case 0:
 					s.Set(k, val)
 				case 1:
-					s.SetWithTTL(k, val, time.Duration((i%5)+1)*time.Millisecond)
+					s.SetWithTTL(k, val, int64((i%5)+1))
 				case 2:
 					_, _ = s.Get(k)
 				case 3:
 					_ = s.Del([]string{k})
 				case 4:
-					_ = s.Expire(k, 3*time.Millisecond)
+					_ = s.Expire(k, 3)
 				case 5:
 					_ = s.Persist(k)
 				case 6:
@@ -775,6 +776,42 @@ func TestStoreEvictionConcurrentStress(t *testing.T) {
 			}
 		}
 		sh.mu.Unlock()
+	}
+}
+
+func TestStoreLargeTTLNoOverflow(t *testing.T) {
+	s := NewShardedStore()
+
+	// 9999999999 seconds in milliseconds (~317 years) overflows time.Duration (ns) but fits int64 ms.
+	const bigValidMs int64 = 9_999_999_999 * 1000
+	s.Set("k1", []byte("keep"))
+	if !s.Expire("k1", bigValidMs) {
+		t.Fatalf("Expire(k1, bigValidMs) = false, want true")
+	}
+	if v, ok := s.Get("k1"); !ok || string(v) != "keep" {
+		t.Fatalf("Get(k1) after large Expire = (%q, %v), want (keep, true)", v, ok)
+	}
+	if pttl := s.PTTL("k1"); pttl <= bigValidMs-10_000 || pttl > bigValidMs {
+		t.Fatalf("PTTL(k1) = %d, want close to %d", pttl, bigValidMs)
+	}
+
+	// Direct Store call with math.MaxInt64 must saturate cleanly to math.MaxInt64 (never wrap negative).
+	s.SetWithTTL("k2", []byte("sat"), math.MaxInt64)
+	if v, ok := s.Get("k2"); !ok || string(v) != "sat" {
+		t.Fatalf("Get(k2) after MaxInt64 SetWithTTL = (%q, %v), want (sat, true)", v, ok)
+	}
+	pttlSat := s.PTTL("k2")
+	// Saturated expireAt should be math.MaxInt64, so PTTL == math.MaxInt64 - nowMs (> MaxInt64/2).
+	if pttlSat <= math.MaxInt64/2 {
+		t.Fatalf("PTTL(k2) after saturated MaxInt64 = %d, want > MaxInt64/2 (clamp to math.MaxInt64, not MaxInt64/4)", pttlSat)
+	}
+
+	s.Set("k3", []byte("sat2"))
+	if !s.Expire("k3", math.MaxInt64) {
+		t.Fatalf("Expire(k3, MaxInt64) = false, want true")
+	}
+	if pttl := s.PTTL("k3"); pttl <= math.MaxInt64/2 {
+		t.Fatalf("PTTL(k3) after saturated Expire(MaxInt64) = %d, want > MaxInt64/2", pttl)
 	}
 }
 

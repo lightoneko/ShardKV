@@ -78,17 +78,34 @@ func (r *Router) SET(args [][]byte) resp.Value {
 		}
 
 		if args2 == ex {
-			if rInt > math.MaxInt64/int64(time.Second) {
+			if rInt > math.MaxInt64/1000 || rInt < math.MinInt64/1000 {
 				return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'set' command")}
 			}
 
-			r.s.SetWithTTL(string(args[0]), args[1], time.Duration(rInt)*time.Second)
+			nowMs := time.Now().UnixMilli()
+
+			var ExpireMs int64
+
+			if rInt*1000 > math.MaxInt64-nowMs {
+				return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'set' command")}
+			} else {
+				ExpireMs = rInt * 1000
+			}
+
+			r.s.SetWithTTL(string(args[0]), args[1], ExpireMs)
 		} else {
-			if rInt > math.MaxInt64/int64(time.Millisecond) {
+
+			nowMs := time.Now().UnixMilli()
+
+			var ExpireMs int64
+
+			if rInt > math.MaxInt64-nowMs {
 				return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'set' command")}
+			} else {
+				ExpireMs = rInt
 			}
 
-			r.s.SetWithTTL(string(args[0]), args[1], time.Duration(rInt)*time.Millisecond)
+			r.s.SetWithTTL(string(args[0]), args[1], ExpireMs)
 		}
 
 		return resp.Value{Type: resp.SimpleString, Bulk: okBytes}
@@ -140,7 +157,21 @@ func (r *Router) EXPIRE(args [][]byte) resp.Value {
 		return resp.Value{Type: resp.Error, Bulk: []byte("ERR value is not an integer or out of range")}
 	}
 
-	ok := r.s.Expire(string(args[0]), time.Duration(rInt)*time.Second)
+	if rInt > math.MaxInt64/1000 || rInt < math.MinInt64/1000 {
+		return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'expire' command")}
+	}
+
+	nowMs := time.Now().UnixMilli()
+
+	var ExpireMs int64
+
+	if rInt*1000 > math.MaxInt64-nowMs {
+		return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'expire' command")}
+	} else {
+		ExpireMs = rInt * 1000
+	}
+
+	ok := r.s.Expire(string(args[0]), ExpireMs)
 
 	if !ok {
 		return resp.Value{Type: resp.Integer, Int: 0}
@@ -165,7 +196,17 @@ func (r *Router) PEXPIRE(args [][]byte) resp.Value {
 		return resp.Value{Type: resp.Error, Bulk: []byte("ERR value is not an integer or out of range")}
 	}
 
-	ok := r.s.Expire(string(args[0]), time.Duration(rInt)*time.Millisecond)
+	nowMs := time.Now().UnixMilli()
+
+	var ExpireMs int64
+
+	if rInt > math.MaxInt64-nowMs {
+		return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'pexpire' command")}
+	} else {
+		ExpireMs = rInt
+	}
+
+	ok := r.s.Expire(string(args[0]), ExpireMs)
 
 	if !ok {
 		return resp.Value{Type: resp.Integer, Int: 0}
@@ -185,7 +226,7 @@ func (r *Router) TTL(args [][]byte) resp.Value {
 		return resp.Value{Type: resp.Integer, Int: pInt}
 	}
 
-	sInt := (pInt + 500) / 1000
+	sInt := pInt/1000 + (pInt%1000+500)/1000
 
 	return resp.Value{Type: resp.Integer, Int: sInt}
 }
