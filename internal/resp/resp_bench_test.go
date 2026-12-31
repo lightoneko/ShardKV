@@ -66,3 +66,27 @@ func BenchmarkReadSetCommand(b *testing.B) {
 		idx++
 	}
 }
+
+func BenchmarkReadCommandSet(b *testing.B) {
+	raw := []byte("*3\r\n$3\r\nSET\r\n$16\r\nkey:000000000001\r\n$64\r\n" +
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n")
+	buf := bytes.Repeat(raw, 1024)
+	br := bufio.NewReader(bytes.NewReader(buf))
+	argsBuf := make([][]byte, 0, 8)
+	idx := 0
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if idx == 1024 {
+			br.Reset(bytes.NewReader(buf))
+			idx = 0
+		}
+		var err error
+		argsBuf, err = ReadCommand(br, argsBuf)
+		if err != nil {
+			b.Fatal(err)
+		}
+		clear(argsBuf)
+		idx++
+	}
+}

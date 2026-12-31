@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -473,4 +475,218 @@ func TestRoundTrip(t *testing.T) {
 	if _, err := ReadValue(r); !errors.Is(err, io.EOF) {
 		t.Fatalf("trailing bytes after round-trip: err = %v, want io.EOF", err)
 	}
+}
+
+func TestReadCommandValidAndErrors(t *testing.T) {
+	t.Run("valid_commands_and_dst_reuse", func(t *testing.T) {
+		raw := "*1\r\n$4\r\nPING\r\n" +
+			"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$8\r\na\r\nb\x00cde\r\n"
+		r := bufio.NewReader(strings.NewReader(raw))
+		dst := make([][]byte, 0, 8)
+
+		args, err := ReadCommand(r, dst)
+		if err != nil {
+			t.Fatalf("ReadCommand #1 failed: %v", err)
+		}
+		if len(args) != 1 || string(args[0]) != "PING" {
+			t.Fatalf("cmd #1 = %q, want [PING]", args)
+		}
+
+		dst = args
+		args, err = ReadCommand(r, dst)
+		if err != nil {
+			t.Fatalf("ReadCommand #2 failed: %v", err)
+		}
+		if len(args) != 3 || string(args[0]) != "SET" || string(args[1]) != "key" || string(args[2]) != "a\r\nb\x00cde" {
+			t.Fatalf("cmd #2 = %q, want [SET key a\\r\\nb\\x00cde]", args)
+		}
+
+		// Clean EOF at next command boundary must stay io.EOF (not ErrInvalidCommand or ErrUnexpectedEOF).
+		_, err = ReadCommand(r, args)
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("clean EOF: err = %v, want io.EOF", err)
+		}
+		if errors.Is(err, ErrInvalidCommand) {
+			t.Fatalf("clean EOF must not match ErrInvalidCommand")
+		}
+	})
+
+	t.Run("invalid_command_frames_match_sentinel", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{"empty_array", "*0\r\n"},
+			{"null_array", "*-1\r\n"},
+			{"top_simple_string", "+PING\r\n"},
+			{"top_error", "-ERR\r\n"},
+			{"top_integer", ":1\r\n"},
+			{"top_bulk_string", "$4\r\nPING\r\n"},
+			{"null_bulk_elem", "*1\r\n$-1\r\n"},
+			{"nested_array_elem", "*1\r\n*1\r\n$4\r\nPING\r\n"},
+			{"simple_string_elem", "*1\r\n+PING\r\n"},
+			{"integer_elem", "*1\r\n:42\r\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ReadCommand(bufio.NewReader(strings.NewReader(tc.raw)), nil)
+				if !errors.Is(err, ErrInvalidCommand) {
+					t.Fatalf("ReadCommand(%q) err = %v, want ErrInvalidCommand", tc.raw, err)
+				}
+			})
+		}
+	})
+
+	t.Run("syntax_and_truncation_do_not_match_invalid_command", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			raw     string
+			wantEOF bool
+		}{
+			{"garbage_prefix", "?garbage\r\n", false},
+			{"garbage_elem_prefix", "*1\r\n?bad\r\n", false},
+			{"array_len_lt_minus_1", "*-2\r\n", false},
+			{"array_len_overflow_cap", "*1048577\r\n", false},
+			{"bulk_len_lt_minus_1", "*1\r\n$-2\r\n", false},
+			{"bulk_len_max_int64", "*1\r\n$9223372036854775807\r\n", false},
+			{"truncated_after_star", "*1\r\n", true},
+			{"truncated_mid_bulk", "*1\r\n$4\r\nPI", true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ReadCommand(bufio.NewReader(strings.NewReader(tc.raw)), nil)
+				if err == nil {
+					t.Fatalf("ReadCommand(%q) unexpectedly succeeded", tc.raw)
+				}
+				if errors.Is(err, ErrInvalidCommand) {
+					t.Fatalf("ReadCommand(%q) err = %v, must NOT match ErrInvalidCommand", tc.raw, err)
+				}
+				if tc.wantEOF && !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("ReadCommand(%q) err = %v, want io.ErrUnexpectedEOF", tc.raw, err)
+				}
+			})
+		}
+	})
+}
+
+func TestReadValueAndCommandAntiOOMAndChunkedRead(t *testing.T) {
+	t.Run("chunked_read_over_4kb_payload", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("ab\r\n\x00cd"), 1500) // 10,500 bytes (> 4096)
+		raw := fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
+
+		v, err := ReadValue(bufio.NewReader(strings.NewReader(raw)))
+		if err != nil {
+			t.Fatalf("ReadValue(>4KB) failed: %v", err)
+		}
+		if v.Type != BulkString || !bytes.Equal(v.Bulk, payload) {
+			t.Fatalf("ReadValue(>4KB) payload mismatch: got len=%d, want len=%d", len(v.Bulk), len(payload))
+		}
+
+		cmdRaw := fmt.Sprintf("*2\r\n$4\r\nECHO\r\n%s", raw)
+		args, err := ReadCommand(bufio.NewReader(strings.NewReader(cmdRaw)), nil)
+		if err != nil {
+			t.Fatalf("ReadCommand(>4KB) failed: %v", err)
+		}
+		if len(args) != 2 || string(args[0]) != "ECHO" || !bytes.Equal(args[1], payload) {
+			t.Fatalf("ReadCommand(>4KB) mismatch: args len=%d, arg1 len=%d", len(args), len(args[1]))
+		}
+	})
+
+	t.Run("depth_limit_allows_max_and_rejects_deeper", func(t *testing.T) {
+		okRaw := strings.Repeat("*1\r\n", MaxNestDepth) + "$2\r\nok\r\n"
+		if _, err := ReadValue(bufio.NewReader(strings.NewReader(okRaw))); err != nil {
+			t.Fatalf("ReadValue at MaxNestDepth (%d) failed: %v", MaxNestDepth, err)
+		}
+
+		badRaw := strings.Repeat("*1\r\n", MaxNestDepth+1) + "$2\r\nok\r\n"
+		if _, err := ReadValue(bufio.NewReader(strings.NewReader(badRaw))); err == nil {
+			t.Fatalf("ReadValue at MaxNestDepth+1 (%d) unexpectedly succeeded", MaxNestDepth+1)
+		}
+	})
+
+	t.Run("declared_huge_headers_with_eof_do_not_preallocate", func(t *testing.T) {
+		cases := []struct {
+			name string
+			fn   func() error
+		}{
+			{
+				name: "ReadValue_array_1M_eof",
+				fn: func() error {
+					_, err := ReadValue(bufio.NewReader(strings.NewReader("*1048576\r\n")))
+					return err
+				},
+			},
+			{
+				name: "ReadValue_nested_100x_1M_eof",
+				fn: func() error {
+					_, err := ReadValue(bufio.NewReader(strings.NewReader(strings.Repeat("*1048576\r\n", 100))))
+					return err
+				},
+			},
+			{
+				name: "ReadValue_bulk_64MB_eof",
+				fn: func() error {
+					_, err := ReadValue(bufio.NewReader(strings.NewReader("$67108860\r\n")))
+					return err
+				},
+			},
+			{
+				name: "ReadCommand_array_1M_eof",
+				fn: func() error {
+					_, err := ReadCommand(bufio.NewReader(strings.NewReader("*1048576\r\n")), nil)
+					return err
+				},
+			},
+			{
+				name: "ReadCommand_bulk_64MB_eof",
+				fn: func() error {
+					_, err := ReadCommand(bufio.NewReader(strings.NewReader("*1\r\n$67108860\r\n")), nil)
+					return err
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var m1, m2 runtime.MemStats
+				runtime.ReadMemStats(&m1)
+				err := tc.fn()
+				runtime.ReadMemStats(&m2)
+
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded", tc.name)
+				}
+				allocBytes := m2.TotalAlloc - m1.TotalAlloc
+				const maxAllowedAlloc = 2 * 1024 * 1024 // 2MB ceiling vs 64MB~7.5GB pre-alloc attack
+				if allocBytes > maxAllowedAlloc {
+					t.Fatalf("%s allocated %d bytes (> %d bytes limit)", tc.name, allocBytes, maxAllowedAlloc)
+				}
+			})
+		}
+	})
+
+	t.Run("read_command_cumulative_total_bytes_limit", func(t *testing.T) {
+		halfPlusOne := MaxCommandBytes/2 + 1
+		// Stream: 1st bulk is valid (halfPlusOne bytes), 2nd bulk header alone pushes sum > MaxCommandBytes
+		// and must be rejected BEFORE attempting to read the 2nd payload.
+		r := io.MultiReader(
+			strings.NewReader(fmt.Sprintf("*2\r\n$%d\r\n", halfPlusOne)),
+			io.LimitReader(zeroReader{}, halfPlusOne),
+			strings.NewReader(fmt.Sprintf("\r\n$%d\r\n", halfPlusOne)),
+		)
+		_, err := ReadCommand(bufio.NewReader(r), nil)
+		if err == nil {
+			t.Fatalf("ReadCommand exceeding MaxCommandBytes unexpectedly succeeded")
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected cumulative command size error before reading 2nd payload, got %v", err)
+		}
+	})
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }

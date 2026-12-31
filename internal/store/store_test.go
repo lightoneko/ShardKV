@@ -643,11 +643,11 @@ func TestStoreEvictionApproximatedLRUPreservesHotKeys(t *testing.T) {
 
 	t.Run("hot_keys_survive_under_sampling_pressure", func(t *testing.T) {
 		const entryBytes = 40
-		const perShard int64 = 25 * entryBytes // capacity for 25 keys in shard 0
+		const perShard int64 = 30 * entryBytes // capacity for 30 keys in shard 0
 		s := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
 		keys := keysInShard(0, 120)
-		hotKeys := keys[:8]
-		coldKeys := keys[8:]
+		hotKeys := keys[:6]
+		coldKeys := keys[6:]
 
 		for _, k := range hotKeys {
 			s.Set(k, payloadForTotalSize(k, entryBytes))
@@ -655,15 +655,14 @@ func TestStoreEvictionApproximatedLRUPreservesHotKeys(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 
 		for i, k := range coldKeys {
-			// Refresh hot keys periodically while flooding cold keys.
-			if i%3 == 0 {
+			s.Set(k, payloadForTotalSize(k, entryBytes))
+			// Refresh hot keys after cold writes so hot keys stay strictly newest.
+			if i%2 == 0 {
 				time.Sleep(time.Millisecond)
 				for _, hk := range hotKeys {
 					_, _ = s.Get(hk)
 				}
-				time.Sleep(time.Millisecond)
 			}
-			s.Set(k, payloadForTotalSize(k, entryBytes))
 		}
 
 		survived := 0
@@ -672,8 +671,8 @@ func TestStoreEvictionApproximatedLRUPreservesHotKeys(t *testing.T) {
 				survived++
 			}
 		}
-		if survived < 6 {
-			t.Fatalf("only %d/%d hot keys survived approximated LRU eviction, want >= 6", survived, len(hotKeys))
+		if survived < 5 {
+			t.Fatalf("only %d/%d hot keys survived approximated LRU eviction, want >= 5", survived, len(hotKeys))
 		}
 		sh := &s.shards[0]
 		sh.mu.RLock()

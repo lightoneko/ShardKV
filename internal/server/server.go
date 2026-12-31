@@ -131,23 +131,24 @@ func (s *Server) handleConn(conn net.Conn) {
 				return
 			}
 		}
-		v, err := resp.ReadValue(reader)
+
+		args, err := resp.ReadCommand(reader, argsBuf)
+
 		if err != nil {
 			var newErr net.Error
 			if errors.As(err, &newErr) && newErr.Timeout() {
 				log.Printf("Error conn timeout : %v", err)
 				return
-			}
-			if errors.Is(err, io.EOF) {
+			} else if errors.Is(err, io.EOF) {
 				return
 			}
-			log.Printf("Error read RESP Value : %v", err)
-			return
-		}
+			if errors.Is(err, resp.ErrInvalidCommand) {
+				log.Printf("Error resp.ErrInvalidCommand : %v", err)
+			} else {
+				log.Printf("Error RESP wrong : %v", err)
+				return
+			}
 
-		args, err := extractArgs(v, argsBuf)
-		if err != nil {
-			log.Printf("Error RESP value line : %v", err)
 			err = resp.WriteValue(writer, resp.Value{Type: resp.Error, Bulk: []byte("ERR protocol error: RESP value line is Error")})
 			if err != nil {
 				log.Printf("Error write RESP Value : %v", err)
@@ -189,29 +190,6 @@ func (s *Server) handleConn(conn net.Conn) {
 			countFlush = 0
 		}
 	}
-}
-
-func extractArgs(v resp.Value, dst [][]byte) ([][]byte, error) {
-	if v.Type != resp.Array {
-		return nil, errors.New("The Value is not Array")
-	} else if v.IsNull {
-		return nil, errors.New("Array is Null")
-	} else if len(v.Array) == 0 {
-		return nil, errors.New("Size of Array is 0")
-	}
-
-	args := dst[:0]
-
-	for _, elem := range v.Array {
-		if elem.Type != resp.BulkString {
-			return nil, errors.New("The element is not BulkString")
-		} else if elem.IsNull {
-			return nil, errors.New("BulkString is Null")
-		}
-		args = append(args, elem.Bulk)
-	}
-
-	return args, nil
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {

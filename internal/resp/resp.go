@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 )
@@ -26,6 +27,19 @@ type Value struct {
 }
 
 func ReadValue(r *bufio.Reader) (Value, error) {
+	remaining := MaxArrayLen
+
+	return readValue(r, 1, &remaining)
+}
+
+func readValue(r *bufio.Reader, depth int, remaining *int64) (Value, error) {
+
+	*remaining--
+
+	if *remaining < 0 {
+		return Value{}, errors.New("Total element size too large")
+	}
+
 	var value Value
 
 	first, err := r.ReadByte()
@@ -35,7 +49,7 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 
 	switch first {
 	case Array:
-		value, err := getArrayRESP(r)
+		value, err := getArrayRESP(r, depth, remaining)
 		if err != nil {
 			return Value{}, err
 		}
@@ -64,7 +78,7 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 			return Value{}, errors.New("invalid resp line")
 		}
 
-		if value.Int+2 > MaxBulkSize {
+		if value.Int > MaxBulkSize-2 {
 			return Value{}, errors.New("Bulk size too large")
 		}
 
@@ -177,23 +191,60 @@ func readNbytes(r *bufio.Reader, count int64) ([]byte, error) {
 		return nil, errors.New("Bulk size too large")
 	}
 
-	nextLine := make([]byte, count)
+	if count <= 4096 {
+		nextLine := make([]byte, count)
 
-	cnt, err := io.ReadFull(r, nextLine)
-	if errors.Is(err, io.EOF) {
-		return nil, io.ErrUnexpectedEOF
-	}
-	if err != nil || int64(cnt) != count {
-		return nil, err
+		cnt, err := io.ReadFull(r, nextLine)
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if err != nil || int64(cnt) != count {
+			return nil, err
+		}
+
+		return nextLine, nil
 	}
 
-	return nextLine, nil
+	fullLine := make([]byte, 0, 4096)
+
+	nextLine := make([]byte, 4096)
+
+	toRead := count
+
+	for toRead > 0 {
+		n := min(toRead, int64(len(nextLine)))
+
+		cnt, err := io.ReadFull(r, nextLine[:n])
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+
+		fullLine = append(fullLine, nextLine[:n]...)
+
+		toRead -= int64(cnt)
+
+	}
+
+	if toRead != 0 {
+		return nil, errors.New("Bulk size not match to bytes count")
+	}
+
+	return fullLine, nil
 }
 
-func getArrayRESP(r *bufio.Reader) (Value, error) {
+const MaxNestDepth int = 8
+
+func getArrayRESP(r *bufio.Reader, depth int, remaining *int64) (Value, error) {
 	var value Value
 	value.Type = Array
 	value.IsNull = true
+
+	if depth > MaxNestDepth {
+		return Value{}, errors.New("Array NestDepth exceeded")
+	}
 
 	line, err := readLine(r)
 	if err != nil {
@@ -221,12 +272,14 @@ func getArrayRESP(r *bufio.Reader) (Value, error) {
 		return Value{}, errors.New("Array too large")
 	}
 
-	elems := make([]Value, value.Int)
-	value.Array = elems
+	initCap := min(value.Int, 16)
+
+	value.Array = make([]Value, 0, initCap)
 
 	var i int64 = 0
 	for ; i < value.Int; i++ {
-		value.Array[i], err = ReadValue(r)
+		value.Array = append(value.Array, Value{})
+		value.Array[i], err = readValue(r, depth+1, remaining)
 		if errors.Is(err, io.EOF) {
 			return Value{}, io.ErrUnexpectedEOF
 		}
@@ -236,6 +289,127 @@ func getArrayRESP(r *bufio.Reader) (Value, error) {
 	}
 
 	return value, nil
+}
+
+var ErrInvalidCommand = errors.New("Err Invalid Command")
+
+const MaxCommandBytes int64 = MaxBulkSize
+
+func ReadCommand(r *bufio.Reader, dst [][]byte) ([][]byte, error) {
+
+	var totalBytes int64
+
+	first, err := r.ReadByte()
+	if err != nil {
+		return nil, err
+	}
+
+	if first != Array {
+		if first == SimpleString || first == Error || first == BulkString || first == Integer {
+			return nil, fmt.Errorf("%w: element is not '*'", ErrInvalidCommand)
+		}
+		return nil, errors.New("First element is not '*'")
+	}
+
+	line, err := readLine(r)
+
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+
+	pInt, err := strconv.ParseInt(string(line), 10, 64)
+	if err != nil {
+		return nil, err
+	}
+
+	if pInt == -1 {
+		return nil, fmt.Errorf("%w: element is '*-1'", ErrInvalidCommand)
+	}
+
+	if pInt == 0 {
+		return nil, fmt.Errorf("%w: element is '*0'", ErrInvalidCommand)
+	}
+
+	if pInt < -1 {
+		return nil, errors.New("invalid resp line")
+	}
+
+	if pInt > MaxArrayLen {
+		return nil, errors.New("Array too large")
+	}
+
+	args := dst[:0]
+
+	var i int64 = 0
+	for ; i < pInt; i++ {
+
+		first, err := r.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+
+		if first != BulkString {
+			if first == SimpleString || first == Error || first == Array || first == Integer {
+				return nil, fmt.Errorf("%w: element is not '$'", ErrInvalidCommand)
+			}
+			return nil, errors.New("First element is not '$'")
+		}
+
+		line, err := readLine(r)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+
+		pInt, err := strconv.ParseInt(string(line), 10, 64)
+		if err != nil {
+			return nil, err
+		}
+
+		if pInt == -1 {
+			return nil, fmt.Errorf("%w: element is '$-1'", ErrInvalidCommand)
+		}
+
+		if pInt < -1 {
+			return nil, errors.New("invalid resp line")
+		}
+
+		if pInt > MaxBulkSize-2 {
+			return nil, errors.New("Bulk size too large")
+		}
+
+		if pInt > MaxCommandBytes-totalBytes {
+			return nil, errors.New("Total Bulk size too large")
+		}
+
+		totalBytes += pInt
+
+		line, err = readNbytes(r, pInt+2)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+
+		if len(line) >= 2 && line[len(line)-2] == '\r' && line[len(line)-1] == '\n' {
+			args = append(args, line[:len(line)-2])
+			continue
+		}
+
+		return nil, errors.New("invalid resp line")
+
+	}
+
+	return args, nil
 }
 
 //---Write
