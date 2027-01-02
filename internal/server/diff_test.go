@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -173,9 +174,11 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 	p := fmt.Sprintf("diff_%d_", time.Now().UnixNano())
 	k1, k2, k3, kEmpty, kBin, kUTF8 := p+"k1", p+"k2", p+"k3", p+"empty", p+"bin", p+"utf8"
 	kTTL1, kTTL2, kExp, kOvf, kOvf2 := p+"ttl1", p+"ttl2", p+"exp", p+"ovf", p+"ovf2"
+	kOpt1, kOpt2, kOpt3 := p+"opt1", p+"opt2", p+"opt3"
+	futurePXAT := strconv.FormatInt(time.Now().UnixMilli()+60_000, 10)
 	defer func() {
 		// Best-effort cleanup on real Redis.
-		_ = realCli.do(t, []string{"DEL", k1, k2, k3, kEmpty, kBin, kUTF8, kTTL1, kTTL2, kExp, kOvf, kOvf2})
+		_ = realCli.do(t, []string{"DEL", k1, k2, k3, kEmpty, kBin, kUTF8, kTTL1, kTTL2, kExp, kOvf, kOvf2, kOpt1, kOpt2, kOpt3})
 	}()
 
 	cases := []struct {
@@ -298,6 +301,36 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 		{"get_after_set_ex_large", []string{"GET", kOvf2}},
 		{"set_ex_add_overflow_err", []string{"SET", kOvf2, "x", "EX", "9223372036854775"}},
 		{"set_px_add_overflow_err", []string{"SET", kOvf2, "x", "PX", "9223372036854775807"}},
+
+		// SET NX / XX / EX / PX / PXAT option combinations & error precedence.
+		{"set_xx_on_missing", []string{"SET", kOpt1, "v1", "XX"}},
+		{"set_nx_on_missing", []string{"SET", kOpt1, "v1", "NX"}},
+		{"set_nx_on_existing", []string{"SET", kOpt1, "v2", "NX"}},
+		{"get_after_failed_nx", []string{"GET", kOpt1}},
+		{"set_xx_on_existing", []string{"SET", kOpt1, "v2", "XX"}},
+		{"get_after_xx", []string{"GET", kOpt1}},
+		{"set_ex_before_nx_missing", []string{"SET", kOpt2, "v1", "EX", "60", "NX"}},
+		{"set_nx_before_ex_existing", []string{"SET", kOpt2, "v2", "nx", "ex", "60"}},
+		{"set_px_before_xx_existing", []string{"SET", kOpt2, "v3", "px", "60000", "xx"}},
+		{"get_after_px_xx", []string{"GET", kOpt2}},
+		{"set_pxat_future_nx", []string{"SET", kOpt3, "alive", "PXAT", futurePXAT, "NX"}},
+		{"get_after_pxat_future", []string{"GET", kOpt3}},
+		{"set_pxat_past_nx_keeps_live", []string{"SET", kOpt3, "dead", "NX", "PXAT", "1000"}},
+		{"get_after_failed_nx_past_pxat", []string{"GET", kOpt3}},
+		{"set_pxat_past_deletes_existing", []string{"SET", kOpt3, "dead", "XX", "PXAT", "1000"}},
+		{"get_after_past_pxat_delete", []string{"GET", kOpt3}},
+		{"set_pxat_zero_err", []string{"SET", kOpt3, "v", "PXAT", "0"}},
+		{"set_pxat_neg_err", []string{"SET", kOpt3, "v", "PXAT", "-5"}},
+		{"set_pxat_non_int_err", []string{"SET", kOpt3, "v", "PXAT", "abc"}},
+		{"set_pxat_missing_arg_err", []string{"SET", kOpt3, "v", "PXAT"}},
+		{"set_nx_xx_conflict_err", []string{"SET", kOpt3, "v", "NX", "XX"}},
+		{"set_xx_nx_conflict_err", []string{"SET", kOpt3, "v", "XX", "NX"}},
+		{"set_ex_px_conflict_err", []string{"SET", kOpt3, "v", "EX", "10", "PX", "1000"}},
+		{"set_ex_ex_last_wins", []string{"SET", kOpt3, "v", "EX", "10", "EX", "20"}},
+		{"set_pxat_ex_conflict_err", []string{"SET", kOpt3, "v", "PXAT", futurePXAT, "EX", "10"}},
+		{"set_syntax_before_invalid_ttl_err", []string{"SET", kOpt3, "v", "EX", "0", "BOGUS"}},
+		{"set_nx_nx_idempotent", []string{"SET", kOpt3, "idem", "NX", "NX"}},
+		{"get_after_nx_nx", []string{"GET", kOpt3}},
 	}
 
 	var diffs int

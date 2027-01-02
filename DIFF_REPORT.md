@@ -7,7 +7,9 @@
 | 阶段 | 用例总数 | 覆盖范围 | 修复前 Diffs | 修复后 Diffs | 典型修复项 |
 | --- | ---: | --- | ---: | ---: | --- |
 | v0 基础命令 | 38 | `PING`/`ECHO`/`GET`/`SET`/`DEL`/`EXISTS`/Pipeline/未知命令 | 10 | **0** | 报错命令名小写格式、`unknown command` 空格格式、参数校验 |
-| v1.5 TTL 扩展 | **89** | 新增 `SET EX/PX`、`EXPIRE`/`PEXPIRE`、`TTL`/`PTTL`、`PERSIST`、0/负数/溢出/覆盖清 TTL/真实到期 | 1 | **0** | 对齐 Redis 7 `EXPIRE`/`PEXPIRE` 多余参数的 `ERR Unsupported option <opt>` 报错 |
+| v1.5 TTL 扩展 | 87 | 新增 `SET EX/PX`、`EXPIRE`/`PEXPIRE`、`TTL`/`PTTL`、`PERSIST`、0/负数/覆盖清 TTL/真实到期 | 1 | **0** | 对齐 Redis 7 `EXPIRE`/`PEXPIRE` 多余参数的 `ERR Unsupported option <opt>` 报错 |
+| v1.6 溢出加固 | 99 | 新增毫秒级大数值与 `int64` 乘/加溢出边界用例（97 条单命令 + Pipeline + 真实到期） | 0 | **0** | 存储层改用毫秒 `int64`，`EXPIRE`/`PEXPIRE`/`SET EX/PX` 两层防溢出与 Redis 7 保持一致 |
+| v1.7 `SET` 选项扩展 | **127** | 新增 `SET NX/XX/EX/PX/PXAT` 任意顺序组合、过去时间戳删除、并发原子抢锁与语法冲突边界 | 3 | **0** | 捕获并对齐 Redis 7 同单位重复选项（`EX 10 EX 20` 后值覆盖）与 `NX`/`XX` 幂等语义 |
 
 ## 复现命令
 
@@ -18,10 +20,11 @@ make check
 
 ---
 
-## v1.5 扩展差分结果摘要（89 项 → 0 diffs）
+## v1.5 ～ v1.7 扩展差分结果摘要（127 项 → 0 diffs）
 
-- 首次运行捕获 1 处真实 Redis 7 差异：`EXPIRE key 10 20` 在 Redis 7 下校验可选标志位（`NX|XX|GT|LT`）返回 `ERR Unsupported option 20`，而非参数数量错误。
-- 修复 `router.go` 中 `EXPIRE`/`PEXPIRE` 超参分支后复跑：**89/89 全绿，`differential check finished: 0 total diffs found`**。
+- v1.5 首次运行捕获 1 处真实 Redis 7 差异：`EXPIRE key 10 20` 在 Redis 7 下校验可选标志位（`NX|XX|GT|LT`）返回 `ERR Unsupported option 20`，而非参数数量错误。
+- v1.6 新增 12 项大数值/溢出边界用例（含 `EXPIRE k 9999999999`、`9223372036854775`、`-9223372036854775808`、`PEXPIRE`/`SET PX` `MaxInt64` 等）。
+- v1.7 新增 28 项 `SET NX/XX/EX/PX/PXAT` 用例，首次差分即捕获 Redis 7 同单位重复选项（`EX 10 EX 20` 后值覆盖而非报语法错）差异；修正后复跑：**127/127 全绿，`differential check finished: 0 total diffs found`**。
 
 ---
 
@@ -30,17 +33,17 @@ make check
 在real-redis里面 对Resp值的返回是有要求的， 比如返回错误时 格式是ERR wrong number of arguments for '小写命令名' command
 同时SET方法还有可选参数 需要处理
 
-测试方法
+测试方法（在仓库根目录执行）：
 
-cd /mnt/d/ObsiRepository/AFTERaLgo/mini-redis
+```bash
 REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
 make check
+```
 
 BEFORE
 
-hina@StarLight:~$ cd /mnt/d/ObsiRepository/AFTERaLgo/mini-redis
-REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
-make check
+```text
+$ REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
 === RUN   TestDiffAgainstRealRedis
 === RUN   TestDiffAgainstRealRedis/ping_no_arg
 === RUN   TestDiffAgainstRealRedis/ping_lower
@@ -152,10 +155,12 @@ make check
 FAIL
 FAIL    mini-redis/internal/server      0.053s
 FAIL
+```
 
 AFTER
 
-hina@StarLight:/mnt/d/ObsiRepository/AFTERaLgo/mini-redis$ REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
+```text
+$ REAL_REDIS_ADDR=127.0.0.1:6379 go test -race -v -run TestDiffAgainstRealRedis ./internal/server
 === RUN   TestDiffAgainstRealRedis
 === RUN   TestDiffAgainstRealRedis/ping_no_arg
 === RUN   TestDiffAgainstRealRedis/ping_lower
@@ -236,4 +241,4 @@ hina@StarLight:/mnt/d/ObsiRepository/AFTERaLgo/mini-redis$ REAL_REDIS_ADDR=127.0
     --- PASS: TestDiffAgainstRealRedis/pipeline_5_commands_in_order (0.00s)
 PASS
 ok      mini-redis/internal/server      1.070s
-hina@StarLight:/mnt/d/ObsiRepository/AFTERaLgo/mini-redis$
+```

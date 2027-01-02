@@ -3,6 +3,7 @@ package command
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -301,5 +302,72 @@ func TestRouterLargeAndOverflowTTL(t *testing.T) {
 	// Key "big" must still exist untouched after rejected overflow EXPIRE/PEXPIRE calls.
 	if got := r.Execute(cmdArgs("GET", "big")); got.Type != resp.BulkString || string(got.Bulk) != "keep" {
 		t.Fatalf("GET big after rejected overflow commands = %+v, want BulkString(keep)", got)
+	}
+}
+
+func TestRouterSetOptionsNXXXAndPXAT(t *testing.T) {
+	r := NewRouter(store.NewShardedStore())
+
+	// Arbitrary option ordering: EX before NX, NX before EX, lowercase flags.
+	if got := r.Execute(cmdArgs("SET", "k1", "v1", "EX", "10", "NX")); got.Type != resp.SimpleString || string(got.Bulk) != "OK" {
+		t.Fatalf("SET k1 EX 10 NX = %+v, want OK", got)
+	}
+	if got := r.Execute(cmdArgs("SET", "k1", "v2", "nx", "ex", "10")); got.Type != resp.BulkString || !got.IsNull {
+		t.Fatalf("SET k1 nx ex 10 (already exists) = %+v, want Null", got)
+	}
+	if got := r.Execute(cmdArgs("SET", "k1", "v2", "px", "10000", "xx")); got.Type != resp.SimpleString || string(got.Bulk) != "OK" {
+		t.Fatalf("SET k1 px 10000 xx = %+v, want OK", got)
+	}
+	if got := r.Execute(cmdArgs("GET", "k1")); got.Type != resp.BulkString || string(got.Bulk) != "v2" {
+		t.Fatalf("GET k1 = %+v, want v2", got)
+	}
+
+	// Plain NX / XX without TTL.
+	if got := r.Execute(cmdArgs("SET", "k2", "a", "XX")); got.Type != resp.BulkString || !got.IsNull {
+		t.Fatalf("SET k2 XX (missing) = %+v, want Null", got)
+	}
+	if got := r.Execute(cmdArgs("SET", "k2", "a", "NX")); got.Type != resp.SimpleString || string(got.Bulk) != "OK" {
+		t.Fatalf("SET k2 NX (missing) = %+v, want OK", got)
+	}
+	if got := r.Execute(cmdArgs("SET", "k2", "b", "NX")); got.Type != resp.BulkString || !got.IsNull {
+		t.Fatalf("SET k2 NX (exists) = %+v, want Null", got)
+	}
+
+	// PXAT future + past timestamp semantics.
+	future := strconv.FormatInt(time.Now().UnixMilli()+5000, 10)
+	if got := r.Execute(cmdArgs("SET", "k3", "v3", "PXAT", future, "NX")); got.Type != resp.SimpleString || string(got.Bulk) != "OK" {
+		t.Fatalf("SET k3 PXAT future NX = %+v, want OK", got)
+	}
+	if got := r.Execute(cmdArgs("PTTL", "k3")); got.Type != resp.Integer || got.Int <= 3000 || got.Int > 5000 {
+		t.Fatalf("PTTL k3 = %+v, want (3000, 5000]", got)
+	}
+	// Past PXAT overwrites & deletes existing key.
+	if got := r.Execute(cmdArgs("SET", "k3", "gone", "XX", "PXAT", "1000")); got.Type != resp.SimpleString || string(got.Bulk) != "OK" {
+		t.Fatalf("SET k3 XX PXAT 1000 = %+v, want OK", got)
+	}
+	if got := r.Execute(cmdArgs("GET", "k3")); got.Type != resp.BulkString || !got.IsNull {
+		t.Fatalf("GET k3 after past PXAT = %+v, want Null", got)
+	}
+
+	// Syntax & mutual exclusion & invalid value checks.
+	errCases := []struct {
+		args    []string
+		wantErr string
+	}{
+		{[]string{"SET", "e", "v", "NX", "XX"}, "ERR syntax error"},
+		{[]string{"SET", "e", "v", "XX", "NX"}, "ERR syntax error"},
+		{[]string{"SET", "e", "v", "EX", "10", "PX", "1000"}, "ERR syntax error"},
+		{[]string{"SET", "e", "v", "PXAT", "1000", "EX", "10"}, "ERR syntax error"},
+		{[]string{"SET", "e", "v", "PXAT"}, "ERR syntax error"},
+		{[]string{"SET", "e", "v", "EX", "0", "BOGUS"}, "ERR syntax error"},
+		{[]string{"SET", "e", "v", "PXAT", "abc"}, "ERR value is not an integer or out of range"},
+		{[]string{"SET", "e", "v", "PXAT", "0"}, "ERR invalid expire time in 'set' command"},
+		{[]string{"SET", "e", "v", "PXAT", "-5"}, "ERR invalid expire time in 'set' command"},
+	}
+	for _, tc := range errCases {
+		got := r.Execute(cmdArgs(tc.args...))
+		if got.Type != resp.Error || string(got.Bulk) != tc.wantErr {
+			t.Fatalf("%v = %+v, want Error(%q)", tc.args, got, tc.wantErr)
+		}
 	}
 }

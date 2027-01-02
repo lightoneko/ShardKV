@@ -61,7 +61,7 @@ docker exec todo-redis redis-benchmark -t set,get -n 1000000 -c 50 -P 16 -r 1000
 
 ### 阶段一（v1-step1）：消除全局锁与分片化
 - `Server.isClosed` 改用 `atomic.Bool`，彻底移除热路径 `s.mu` 争抢；`SetReadDeadline` 门控仅在 `reader.Buffered() == 0` 时刷新。
-- 存储层重构为 **64 分片 `ShardedStore`**（FNV-1a 哈希 + `[32]byte` padding 防伪共享）。
+- 存储层重构为 **64 分片 `ShardedStore`**（FNV-1a 哈希；初版使用 `[32]byte` 填充实际总长 80B，后续重构为末尾 `[16]byte` 凑整精确 **64 字节** Cache Line 对齐，并以 `unsafe.Sizeof(shard{})%64 == 0` 单测锁定）。
 - 常用回复（`OK`/`PONG` 等）复用包级只读 `[]byte`。
 
 | 场景 (`-c 50 -r 10000 -d 64`) | 命令 | `v0` | `v1-step1` | 相对 `v0` 变化 | 相对真 Redis 7 |
@@ -93,5 +93,6 @@ docker exec todo-redis redis-benchmark -t set,get -n 1000000 -c 50 -P 16 -r 1000
 
 ## 5. 工程权衡与实验局限
 
-- **剩余 4.66 allocs/cmd 权衡**：主要分布在 `readNbytes`（正文拷贝）、`getArrayRESP`（协议结构体数组）、`bytes.Clone`（防调用方修改共享切片）及 `SET` 的 `string(key)` 转换；出于内存安全与代码可维护性考虑暂不做 `unsafe` 零拷贝。
-- **实验局限**：压测端与服务端运行在同一台 WSL2 宿主机存在 CPU 竞争，非独立物理 Linux 节点压测；v1 压测基于纯 String 子集（尚未包含持久化磁盘 IO 开销）。
+- **后续进一步优化（`ReadCommand` 扁平化解析）**：服务端热路径绕过 `ReadValue` + `extractArgs` 中间 `[]resp.Value` 分配，直读单层 `BulkString` 数组到复用 `argsBuf`，微基准单条 `SET` 解析从 `242.7 ns/op, 333 B/op, 4 allocs/op` 降至 **`148.5 ns/op, 109 B/op, 3 allocs/op`**（耗时 -38.8%，分配字节 -67.3%）。
+- **剩余堆分配权衡**：主要分布在 `readNbytes`（正文拷贝）、`bytes.Clone`（防调用方修改共享切片）及 `SET` 的 `string(key)` 转换；出于内存安全与代码可维护性考虑暂不做 `unsafe` 零拷贝。
+- **统计口径与实验局限**：`MAX_MEMORY_BYTES` 淘汰预算仅统计 `key + value` 有效载荷字节数（不含 Go `map` 桶/结构体元数据开销）；压测端与服务端运行在同一台 WSL2 宿主机存在 CPU 竞争，非独立物理 Linux 节点压测；v1 压测基于纯内存子集（尚未包含持久化磁盘 IO 开销）。

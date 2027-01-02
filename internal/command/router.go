@@ -52,64 +52,167 @@ func (r *Router) GET(args [][]byte) resp.Value {
 
 const ex string = "EX"
 const px string = "PX"
+const pxat string = "PXAT"
+
+const nx string = "NX"
+const xx string = "XX"
 
 func (r *Router) SET(args [][]byte) resp.Value {
 	if len(args) < 2 {
 		return wrongArgsErr("SET")
 	}
+
 	if len(args) > 2 {
-		if len(args) != 4 {
+		existStatus := 0
+		expireStatus := 0
+		expireTimeString := ""
+		expireTime := int64(0)
+
+		for i := 2; i < len(args); i++ {
+			argsi := strings.ToUpper(string(args[i]))
+
+			if argsi == ex {
+				if expireStatus != 0 && expireStatus != store.EX {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				expireStatus = store.EX
+
+				if i+1 < len(args) {
+					expireTimeString = strings.ToUpper(string(args[i+1]))
+					i++
+				} else {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				continue
+			} else if argsi == px {
+				if expireStatus != 0 && expireStatus != store.PX {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				expireStatus = store.PX
+
+				if i+1 < len(args) {
+					expireTimeString = strings.ToUpper(string(args[i+1]))
+					i++
+				} else {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				continue
+			} else if argsi == pxat && expireStatus != store.PXAT {
+				if expireStatus != 0 {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				expireStatus = store.PXAT
+
+				if i+1 < len(args) {
+					expireTimeString = strings.ToUpper(string(args[i+1]))
+					i++
+				} else {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				continue
+			}
+
+			if argsi == nx {
+				if existStatus == store.XX {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				existStatus = store.NX
+				continue
+			} else if argsi == xx {
+				if existStatus == store.NX {
+					return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+				}
+
+				existStatus = store.XX
+				continue
+			}
+
+			//must match according syntax
 			return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
 		}
 
-		args2 := strings.ToUpper(string(args[2]))
+		setStatus := true
 
-		if args2 != ex && args2 != px {
-			return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
+		if expireStatus == store.NoExpireTime {
+			opt := store.SetOption{
+				ExistStatus:  existStatus,
+				ExpireStatus: expireStatus,
+				ExpireTime:   expireTime,
+			}
+
+			setStatus = r.s.SetWithOption(string(args[0]), args[1], opt)
+
+			if setStatus == false {
+				switch existStatus {
+				case store.NX:
+					return resp.Value{Type: resp.BulkString, IsNull: true}
+				case store.XX:
+					return resp.Value{Type: resp.BulkString, IsNull: true}
+				}
+			}
+
+			return resp.Value{Type: resp.SimpleString, Bulk: okBytes}
 		}
 
-		rInt, err := strconv.ParseInt(string(args[3]), 10, 64)
+		expireTime, err := strconv.ParseInt(expireTimeString, 10, 64)
 		if err != nil {
 			return resp.Value{Type: resp.Error, Bulk: []byte("ERR value is not an integer or out of range")}
 		}
 
-		if rInt <= 0 {
+		if expireTime <= 0 {
 			return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'set' command")}
 		}
 
-		if args2 == ex {
-			if rInt > math.MaxInt64/1000 || rInt < math.MinInt64/1000 {
+		switch expireStatus {
+		case store.EX:
+			if expireTime > math.MaxInt64/1000 || expireTime < math.MinInt64/1000 {
 				return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'set' command")}
 			}
 
 			nowMs := time.Now().UnixMilli()
 
-			var ExpireMs int64
-
-			if rInt*1000 > math.MaxInt64-nowMs {
+			if expireTime*1000 > math.MaxInt64-nowMs {
 				return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'set' command")}
 			} else {
-				ExpireMs = rInt * 1000
+				expireTime = expireTime * 1000
 			}
-
-			r.s.SetWithTTL(string(args[0]), args[1], ExpireMs)
-		} else {
-
+		case store.PX:
 			nowMs := time.Now().UnixMilli()
 
-			var ExpireMs int64
-
-			if rInt > math.MaxInt64-nowMs {
+			if expireTime > math.MaxInt64-nowMs {
 				return resp.Value{Type: resp.Error, Bulk: []byte("ERR invalid expire time in 'set' command")}
 			} else {
-				ExpireMs = rInt
+				//expireTime = expireTime
 			}
+		} // PXAT 的 已经在 store里判了 虽然乱了点
 
-			r.s.SetWithTTL(string(args[0]), args[1], ExpireMs)
+		opt := store.SetOption{
+			ExistStatus:  existStatus,
+			ExpireStatus: expireStatus,
+			ExpireTime:   expireTime,
 		}
 
-		return resp.Value{Type: resp.SimpleString, Bulk: okBytes}
+		setStatus = r.s.SetWithOption(string(args[0]), args[1], opt)
 
+		if setStatus == false {
+			switch existStatus {
+			case store.NX:
+				return resp.Value{Type: resp.BulkString, IsNull: true}
+			case store.XX:
+				return resp.Value{Type: resp.BulkString, IsNull: true}
+			}
+		}
+
+		//还有重复参数的也得判错
+
+		return resp.Value{Type: resp.SimpleString, Bulk: okBytes}
 	}
 
 	r.s.Set(string(args[0]), args[1])

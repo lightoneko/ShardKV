@@ -6,8 +6,10 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func allStores() []struct {
@@ -811,6 +813,156 @@ func TestStoreLargeTTLNoOverflow(t *testing.T) {
 	}
 	if pttl := s.PTTL("k3"); pttl <= math.MaxInt64/2 {
 		t.Fatalf("PTTL(k3) after saturated Expire(MaxInt64) = %d, want > MaxInt64/2", pttl)
+	}
+}
+
+func TestShardCacheLinePadding(t *testing.T) {
+	size := unsafe.Sizeof(shard{})
+	if size == 0 || size%64 != 0 {
+		t.Fatalf("unsafe.Sizeof(shard{}) = %d, want non-zero multiple of 64 bytes to prevent false sharing", size)
+	}
+	if off := unsafe.Offsetof(shard{}.mu); off != 0 {
+		t.Fatalf("unsafe.Offsetof(shard{}.mu) = %d, want 0", off)
+	}
+}
+
+func TestStoreSetWithOptionNXAndXX(t *testing.T) {
+	t.Run("nx_xx_on_missing_live_and_expired", func(t *testing.T) {
+		s := NewShardedStore()
+
+		// XX on missing -> false.
+		if ok := s.SetWithOption("k", []byte("v1"), SetOption{ExistStatus: XX}); ok {
+			t.Fatalf("XX on missing key = true, want false")
+		}
+		if _, exists := s.Get("k"); exists {
+			t.Fatalf("key should not exist after failed XX")
+		}
+
+		// NX on missing -> true.
+		if ok := s.SetWithOption("k", []byte("v1"), SetOption{ExistStatus: NX}); !ok {
+			t.Fatalf("NX on missing key = false, want true")
+		}
+		// NX on live -> false, preserves old value.
+		if ok := s.SetWithOption("k", []byte("v2"), SetOption{ExistStatus: NX}); ok {
+			t.Fatalf("NX on live key = true, want false")
+		}
+		if v, exists := s.Get("k"); !exists || string(v) != "v1" {
+			t.Fatalf("Get(k) after failed NX = (%q, %v), want (v1, true)", v, exists)
+		}
+
+		// XX on live with short PX -> true.
+		if ok := s.SetWithOption("k", []byte("v2"), SetOption{ExistStatus: XX, ExpireStatus: PX, ExpireTime: 30}); !ok {
+			t.Fatalf("XX on live key = false, want true")
+		}
+		if v, exists := s.Get("k"); !exists || string(v) != "v2" {
+			t.Fatalf("Get(k) after XX = (%q, %v), want (v2, true)", v, exists)
+		}
+
+		time.Sleep(50 * time.Millisecond)
+
+		// XX on expired key -> false, and must clean up stale entry.
+		if ok := s.SetWithOption("k", []byte("v3"), SetOption{ExistStatus: XX}); ok {
+			t.Fatalf("XX on expired key = true, want false")
+		}
+		sh := &s.shards[hashStringToShard("k")]
+		sh.mu.RLock()
+		_, stillInEntry := sh.entry["k"]
+		_, stillInExpires := sh.expires["k"]
+		usedAfterXX := sh.usedBytes
+		sh.mu.RUnlock()
+		if stillInEntry || stillInExpires || usedAfterXX != 0 {
+			t.Fatalf("expired key not cleaned on failed XX: entry=%v expires=%v usedBytes=%d", stillInEntry, stillInExpires, usedAfterXX)
+		}
+
+		// NX on expired key -> true.
+		s.SetWithTTL("k2", []byte("old"), 25)
+		time.Sleep(45 * time.Millisecond)
+		if ok := s.SetWithOption("k2", []byte("new"), SetOption{ExistStatus: NX}); !ok {
+			t.Fatalf("NX on expired key = false, want true")
+		}
+		if v, exists := s.Get("k2"); !exists || string(v) != "new" {
+			t.Fatalf("Get(k2) after NX on expired = (%q, %v), want (new, true)", v, exists)
+		}
+	})
+
+	t.Run("pxat_future_and_past_semantics", func(t *testing.T) {
+		s := NewShardedStore()
+		future := time.Now().UnixMilli() + 60_000
+		if ok := s.SetWithOption("p", []byte("alive"), SetOption{ExpireStatus: PXAT, ExpireTime: future}); !ok {
+			t.Fatalf("PXAT future = false, want true")
+		}
+		if pttl := s.PTTL("p"); pttl <= 50_000 || pttl > 60_000 {
+			t.Fatalf("PTTL(p) = %d, want (50000, 60000]", pttl)
+		}
+
+		// NX + past PXAT on existing key must fail AND preserve existing key.
+		if ok := s.SetWithOption("p", []byte("dead"), SetOption{ExistStatus: NX, ExpireStatus: PXAT, ExpireTime: 1000}); ok {
+			t.Fatalf("NX + past PXAT on live key = true, want false")
+		}
+		if v, exists := s.Get("p"); !exists || string(v) != "alive" {
+			t.Fatalf("live key corrupted by failed NX+past PXAT: (%q, %v)", v, exists)
+		}
+
+		// Unconditional past PXAT on existing key must return true AND delete existing key.
+		if ok := s.SetWithOption("p", []byte("dead"), SetOption{ExpireStatus: PXAT, ExpireTime: 1000}); !ok {
+			t.Fatalf("past PXAT on live key = false, want true")
+		}
+		if v, exists := s.Get("p"); exists {
+			t.Fatalf("key still exists after past PXAT overwrite: (%q, %v), want deleted", v, exists)
+		}
+
+		// Past PXAT on full shard must NOT evict live keys.
+		const entryBytes = 40
+		const perShard int64 = 3 * entryBytes
+		bounded := NewShardedStoreWithMaxMemory(perShard * int64(shardNum))
+		keys := keysInShard(0, 4)
+		for _, k := range keys[:3] {
+			bounded.Set(k, payloadForTotalSize(k, entryBytes))
+		}
+		if ok := bounded.SetWithOption(keys[3], payloadForTotalSize(keys[3], entryBytes), SetOption{ExpireStatus: PXAT, ExpireTime: 1000}); !ok {
+			t.Fatalf("past PXAT on bounded store = false, want true")
+		}
+		for _, k := range keys[:3] {
+			if _, exists := bounded.Get(k); !exists {
+				t.Fatalf("live key %q was unexpectedly evicted by past PXAT write", k)
+			}
+		}
+	})
+}
+
+func TestStoreSetWithOptionConcurrentNXLock(t *testing.T) {
+	s := NewShardedStore()
+	const workers = 50
+	const rounds = 100
+
+	for round := range rounds {
+		lockKey := fmt.Sprintf("dist-lock-%d", round)
+		var winners atomic.Int64
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(workers)
+
+		for w := range workers {
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				ok := s.SetWithOption(lockKey, []byte(fmt.Sprintf("owner-%d", id)), SetOption{
+					ExistStatus:  NX,
+					ExpireStatus: PX,
+					ExpireTime:   5000,
+				})
+				if ok {
+					winners.Add(1)
+				}
+			}(w)
+		}
+
+		close(start)
+		wg.Wait()
+
+		if got := winners.Load(); got != 1 {
+			t.Fatalf("round %d: %d goroutines acquired NX lock simultaneously, want exactly 1", round, got)
+		}
 	}
 }
 
